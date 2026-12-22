@@ -1,0 +1,42 @@
+@host = http://localhost:5180
+@batchId = 0b0b6b8e-2f6a-4d0e-9a51-6f4b1a7c0001
+
+### Ingest a batch. Send it twice: the first returns 202, the second 409 (in flight) or 200 (duplicate).
+# Set "ts" to within the last 72 hours, or the batch is rejected with 400.
+POST {{host}}/api/v1/ingest/batches
+Content-Type: application/json
+
+{
+  "batchId": "{{batchId}}",
+  "points": [
+    { "vehicleId": 1, "ts": "{{$datetime iso8601}}", "lat": 52.5200, "lon": 13.4050, "speedKmh": 42.5, "heading": 90 },
+    { "vehicleId": 2, "ts": "{{$datetime iso8601}}", "lat": 52.5100, "lon": 13.3900, "speedKmh": 30.0, "heading": 180 }
+  ]
+}
+
+### Vehicles nearby right now
+GET {{host}}/api/v1/vehicles/nearby?lat=52.52&lon=13.405&radiusMeters=1000
+
+### Create a geofence
+POST {{host}}/api/v1/geofences
+Content-Type: application/json
+
+{
+  "name": "Depot",
+  "polygon": [
+    { "lat": 52.515, "lon": 13.395 }, { "lat": 52.515, "lon": 13.415 },
+    { "lat": 52.525, "lon": 13.415 }, { "lat": 52.525, "lon": 13.395 }
+  ]
+}
+
+### Start a trip
+POST {{host}}/api/v1/trips
+Content-Type: application/json
+
+{ "vehicleId": 1, "destinationGeofenceId": 1 }
+
+### ETA
+GET {{host}}/api/v1/trips/1/eta
+
+### Health
+GET {{host}}/health

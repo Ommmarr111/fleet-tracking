@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Fleet.Core/Fleet.Core.csproj" />
+    <Project Path="src/Fleet.Infrastructure/Fleet.Infrastructure.csproj" />
+    <Project Path="src/Fleet.Api/Fleet.Api.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/Fleet.Simulator/Fleet.Simulator.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Fleet.Tests/Fleet.Tests.csproj" />
+  </Folder>
+</Solution>

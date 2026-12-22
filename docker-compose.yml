@@ -1,0 +1,45 @@
+# Host ports are offset (5442 / 6389) so they don't collide with other local stacks on 5432 / 6379.
+name: fleet-tracking
+
+services:
+  postgres:
+    image: postgis/postgis:17-3.5
+    environment:
+      POSTGRES_USER: fleet
+      POSTGRES_PASSWORD: fleet
+      POSTGRES_DB: fleet
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - max_wal_size=4GB          # fewer checkpoints during sustained COPY load
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - max_connections=200
+    ports:
+      - "5442:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fleet -d fleet"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    # Hot state is rebuildable from the stream of new pings, so no persistence. noeviction: never silently evict
+    # dedup keys or positions; fail loudly instead if memory runs out.
+    command: ["redis-server", "--appendonly", "no", "--save", "", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6389:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:

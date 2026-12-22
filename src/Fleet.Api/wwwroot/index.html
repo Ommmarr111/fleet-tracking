@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet live map</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@microsoft/signalr@10.0.11/dist/browser/signalr.min.js" integrity="sha384-N+pL/4qXZHZcvsa6hVMd5/7cdF3lC59ZMNHeQyRo5q9jmC7yw0hcJILPjUDSU7ZS" crossorigin="anonymous"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-columns: 1fr 400px; font: 14px/1.45 system-ui, sans-serif; color: #1d2733; }
+  #map { height: 100%; }
+  #map.offline { filter: grayscale(.85); }
+  aside { overflow-y: auto; border-left: 1px solid #d5dbe1; background: #f7f8fa; padding: 14px; }
+  section { background: #fff; border: 1px solid #dfe4e9; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+  h1 { font-size: 17px; margin: 0 0 8px; } h2 { font-size: 14px; margin: 0 0 8px; }
+  button, select, input[type=text] { font: inherit; padding: 5px 10px; border: 1px solid #b9c2cb; border-radius: 5px; background: #fff; max-width: 100%; }
+  button { cursor: pointer; } button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: #1f5fbf; border-color: #1f5fbf; color: #fff; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+  .status { font-weight: 600; } .status.on { color: #16703c; } .status.off { color: #b3261e; }
+  .muted { color: #5b6773; } .result { margin-top: 8px; padding: 8px; background: #eef4fc; border-radius: 5px; }
+  dl { display: grid; grid-template-columns: 1fr auto; gap: 3px 10px; margin: 0; } dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  ul { list-style: none; margin: 8px 0 0; padding: 0; } li { padding: 7px 0; border-top: 1px solid #e8ecef; }
+  li button { padding: 1px 7px; float: right; }
+  @media (max-width: 800px) { body { grid-template-columns: 1fr; grid-template-rows: 55vh auto; height: auto; } #map { height: 55vh; } }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<aside>
+  <section>
+    <h1>Fleet live map</h1>
+    <div><span id="status" class="status off">Connecting…</span> <span id="fleet" class="muted"></span></div>
+    <div class="row"><button id="toggle" class="primary" disabled>Disconnect</button></div>
+    <div id="resync" class="result" hidden></div>
+  </section>
+
+  <section>
+    <h2>Nearby search</h2>
+    <div id="nearby" class="muted">Click the map to search around a point.</div>
+    <div class="row"><label>Radius <input id="radius" type="range" min="200" max="5000" step="100" value="1000"></label> <span id="radiusText"></span></div>
+    <div class="row"><input id="fenceName" type="text" maxlength="100" placeholder="Geofence name" aria-label="Geofence name"><button id="saveFence" disabled>Save circle as geofence</button></div>
+  </section>
+
+  <section>
+    <h2>Trips</h2>
+    <div id="selected" class="muted">Click a vehicle to select it.</div>
+    <div class="row"><select id="fence" aria-label="Destination geofence"></select><button id="start" disabled>Start trip</button></div>
+    <div id="tripError" class="status off"></div>
+    <ul id="trips"></ul>
+  </section>
+
+  <section>
+    <h2>Pipeline, last minute</h2>
+    <dl id="stats"></dl>
+  </section>
+</aside>
+
+<script>
+const $ = id => document.getElementById(id);
+const COLORS = { normal: '#1f5fbf', near: '#e07b00', selected: '#b3261e' };
+// One canvas for everything: a second one on top would swallow clicks on the vehicles below it.
+const map = L.map('map', { renderer: L.canvas({ padding: 0.3 }) }).setView([52.52, 13.405], 13);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+
+async function api(path, body) {
+  const response = await fetch('/api/v1' + path, body === undefined ? undefined
+    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const json = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(json?.errors ? Object.values(json.errors).flat().join(' ') : json?.title ?? `HTTP ${response.status}`);
+  return json;
+}
+
+/** Runs fn now and then again `ms` after each run finishes. A failed run is simply retried. */
+function every(ms, fn) {
+  const run = async () => { try { await fn(); } catch { /* next round */ } setTimeout(run, ms); };
+  run();
+}
+
+// ---- Vehicles ------------------------------------------------------------
+const vehicles = new Map(); // id -> { point, time, marker }
+let selected = null, near = new Set();
+
+function restyle(id) {
+  const v = vehicles.get(id);
+  if (!v) return;
+  const color = id === selected ? COLORS.selected : near.has(id) ? COLORS.near : COLORS.normal;
+  v.marker.setStyle({ color, fillColor: color, radius: id === selected ? 8 : 5 });
+}
+
+/** The one rule clients need: per vehicle, the highest recordedAt wins. */
+function apply(point) {
+  const time = Date.parse(point.recordedAt);
+  const v = vehicles.get(point.vehicleId);
+  if (v) {
+    if (time <= v.time) return;
+    v.point = point; v.time = time;
+    v.marker.setLatLng([point.latitude, point.longitude]);
+    return;
+  }
+  const marker = L.circleMarker([point.latitude, point.longitude],
+    { radius: 5, weight: 1, color: COLORS.normal, fillColor: COLORS.normal, fillOpacity: .8 })
+    .bindTooltip(() => { const p = vehicles.get(point.vehicleId).point; return `Vehicle ${p.vehicleId}, ${p.speedKmh ?? '?'} km/h`; })
+    .on('click', e => { L.DomEvent.stop(e); select(point.vehicleId); })
+    .addTo(map);
+  vehicles.set(point.vehicleId, { point, time, marker });
+}
+
+function select(id) {
+  const previous = selected;
+  selected = id;
+  restyle(previous); restyle(id);
+  $('selected').textContent = `Vehicle ${id} selected`;
+  updateStart();
+}
+
+setInterval(() => { $('fleet').textContent = `${vehicles.size} vehicles`; }, 1000);
+
+// ---- Connection ----------------------------------------------------------
+const connection = new signalR.HubConnectionBuilder()
+  .withUrl('/hubs/fleet')
+  .withAutomaticReconnect({ nextRetryDelayInMilliseconds: () => 1000 })
+  .build();
+let offlineSince = null;
+
+connection.on('Positions', points => points.forEach(apply));
+connection.onreconnecting(() => showOffline('Connection lost, reconnecting…'));
+connection.onreconnected(() => resync(performance.now()));
+
+function showOffline(text) {
+  offlineSince ??= Date.now();
+  $('status').textContent = text;
+  $('status').className = 'status off';
+  $('map').classList.add('offline');
+}
+
+/** Used for the first connect and every reconnect alike: join the group, get a snapshot, snap to it. */
+async function resync(startedAt) {
+  const before = new Map([...vehicles].map(([id, v]) => [id, v.marker.getLatLng()]));
+  const snapshot = await connection.invoke('SubscribeAll');
+  snapshot.forEach(apply);
+  const tookMs = Math.round(performance.now() - startedAt);
+
+  $('status').textContent = 'Live';
+  $('status').className = 'status on';
+  $('map').classList.remove('offline');
+  $('toggle').textContent = 'Disconnect';
+  $('toggle').disabled = false;
+  if (offlineSince === null) return;
+
+  const offlineSeconds = (Date.now() - offlineSince) / 1000;
+  offlineSince = null;
+
+  // Red lines: how far each marker was from the truth.
+  const jumps = [], lines = L.layerGroup().addTo(map);
+  for (const [id, old] of before) {
+    const now = vehicles.get(id).marker.getLatLng();
+    const meters = map.distance(old, now);
+    if (meters < 1) continue;
+    jumps.push(meters);
+    L.polyline([old, now], { color: COLORS.selected, weight: 2, opacity: .7 }).addTo(lines);
+  }
+  setTimeout(() => lines.remove(), 6000);
+
+  const average = jumps.length ? jumps.reduce((a, b) => a + b) / jumps.length : 0;
+  $('resync').hidden = false;
+  $('resync').textContent = `Offline for ${offlineSeconds.toFixed(1)} s. ${jumps.length} of ${before.size} markers were out of date, ` +
+    `by ${Math.round(average)} m on average and ${Math.round(jumps.length ? Math.max(...jumps) : 0)} m at most. ` +
+    `All snapped to the latest position ${tookMs} ms after reconnecting started.`;
+
+  // Independent check through the REST API: read the server's positions, give anything newer than our snapshot
+  // time for its broadcast tick, then require every marker to be at least as new as what the server had.
+  const center = map.getCenter();
+  const truth = await api(`/vehicles/nearby?lat=${center.lat}&lon=${center.lng}&radiusMeters=50000&limit=500`);
+  await new Promise(done => setTimeout(done, 1500));
+  const behind = truth.filter(t => !vehicles.has(t.position.vehicleId) ||
+    vehicles.get(t.position.vehicleId).time < Date.parse(t.position.recordedAt)).length;
+  $('resync').textContent += ` Checked against the server: ${behind} of ${truth.length} behind.`;
+}
+
+async function connect() {
+  $('toggle').disabled = true;
+  for (;;) {
+    const startedAt = performance.now();
+    try {
+      await connection.start();
+      return await resync(startedAt);
+    } catch {
+      showOffline('Server unreachable, retrying…');
+      if (connection.state !== signalR.HubConnectionState.Disconnected) await connection.stop();
+      await new Promise(done => setTimeout(done, 1000));
+    }
+  }
+}
+
+$('toggle').onclick = async () => {
+  if (connection.state === signalR.HubConnectionState.Disconnected) return connect();
+  await connection.stop();
+  showOffline('Disconnected: the map is frozen, vehicles keep moving');
+  $('toggle').textContent = 'Reconnect';
+};
+
+// ---- Nearby search -------------------------------------------------------
+let circle = null;
+const radius = () => Number($('radius').value);
+
+map.on('click', e => {
+  circle ??= L.circle(e.latlng, { radius: radius(), color: COLORS.near, weight: 2, fillOpacity: .06, interactive: false }).addTo(map);
+  circle.setLatLng(e.latlng);
+  $('saveFence').disabled = false;
+  searchNearby().catch(() => {});
+});
+$('radius').oninput = () => { $('radiusText').textContent = `${radius()} m`; circle?.setRadius(radius()); };
+$('radius').oninput();
+
+async function searchNearby() {
+  if (!circle) return;
+  const { lat, lng } = circle.getLatLng();
+  const found = await api(`/vehicles/nearby?lat=${lat}&lon=${lng}&radiusMeters=${radius()}&limit=500`);
+  const previous = near;
+  near = new Set(found.map(f => f.position.vehicleId));
+  new Set([...previous, ...near]).forEach(restyle);
+  $('nearby').textContent = found.length
+    ? `${found.length} vehicles in range. Closest: vehicle ${found[0].position.vehicleId} at ${Math.round(found[0].distanceMeters)} m.`
+    : 'No vehicles in range.';
+}
+every(1000, searchNearby);
+
+// ---- Geofences -----------------------------------------------------------
+const fences = new Map(); // id -> geofence
+
+function addFence(fence) {
+  if (fences.has(fence.id)) return;
+  fences.set(fence.id, fence);
+  const label = document.createElement('span'); // an element, so a name can't inject HTML
+  label.textContent = fence.name;
+  L.polygon(fence.polygon.map(c => [c.lat, c.lon]), { color: '#16703c', weight: 2, fillOpacity: .12, interactive: false })
+    .bindTooltip(label, { permanent: true, direction: 'center' }).addTo(map);
+  $('fence').add(new Option(fence.name, fence.id));
+  updateStart();
+}
+
+every(5000, async () => (await api('/geofences')).reverse().forEach(addFence));
+
+$('saveFence').onclick = async () => {
+  const { lat, lng } = circle.getLatLng();
+  const polygon = Array.from({ length: 32 }, (_, i) => {
+    const angle = i / 32 * 2 * Math.PI;
+    return { lat: lat + radius() * Math.sin(angle) / 111320,
+             lon: lng + radius() * Math.cos(angle) / (111320 * Math.cos(lat * Math.PI / 180)) };
+  });
+  try {
+    const fence = await api('/geofences', { name: $('fenceName').value.trim() || 'Geofence', polygon });
+    addFence(fence);
+    $('fence').value = fence.id;
+    $('fenceName').value = '';
+  } catch (error) { $('nearby').textContent = error.message; }
+};
+
+// ---- Trips ---------------------------------------------------------------
+const clock = iso => new Date(iso).toLocaleTimeString();
+const span = seconds => {
+  const s = Math.round(Math.abs(seconds));
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
+};
+const updateStart = () => { $('start').disabled = selected === null || fences.size === 0; };
+
+function describe(trip, eta) {
+  const first = trip.initialEstimatedArrivalAt ? `first estimate ${clock(trip.initialEstimatedArrivalAt)}` : 'no first estimate';
+  if (trip.status === 'cancelled') return 'cancelled';
+  if (trip.status === 'arrived') {
+    const error = trip.etaErrorSeconds;
+    return `arrived ${clock(trip.arrivedAt)}, ${first}` +
+      (error === null ? '' : Math.abs(error) < 1 ? ', on time' : `, ${span(error)} ${error > 0 ? 'late' : 'early'}`);
+  }
+  if (eta?.status !== 'en_route') return `on the way, no recent position, ${first}`;
+  return `on the way, ETA ${clock(eta.estimatedArrivalAt)} (${span((Date.parse(eta.estimatedArrivalAt) - Date.now()) / 1000)}), ` +
+    `${(eta.distanceMeters / 1000).toFixed(2)} km at ${Math.round(eta.speedKmh)} km/h, ${first}`;
+}
+
+async function refreshTrips() {
+  const trips = (await api('/trips')).slice(0, 12);
+  const etas = await Promise.all(trips.map(t => t.status === 'active' ? api(`/trips/${t.id}/eta`).catch(() => null) : null));
+  $('trips').replaceChildren(...trips.map((trip, i) => {
+    const li = document.createElement('li');
+    if (trip.status === 'active') {
+      const cancel = document.createElement('button');
+      cancel.textContent = 'Cancel';
+      cancel.onclick = () => api(`/trips/${trip.id}/cancel`, {}).catch(() => {}).then(refreshTrips);
+      li.append(cancel);
+    }
+    const title = document.createElement('strong');
+    title.textContent = `Vehicle ${trip.vehicleId} → ${fences.get(trip.destinationGeofenceId)?.name ?? 'geofence ' + trip.destinationGeofenceId}`;
+    const detail = document.createElement('div');
+    detail.textContent = describe(trip, etas[i]);
+    li.append(title, detail);
+    return li;
+  }));
+}
+every(2000, refreshTrips);
+
+$('start').onclick = async () => {
+  $('tripError').textContent = '';
+  try {
+    await api('/trips', { vehicleId: selected, destinationGeofenceId: Number($('fence').value) });
+    await refreshTrips();
+  } catch (error) { $('tripError').textContent = error.message; }
+};
+
+// ---- Pipeline stats ------------------------------------------------------
+every(2000, async () => {
+  const s = await api('/stats');
+  const rows = {
+    'Persist buffer': `${s.persistQueueDepth} batches`,
+    'DB flush p95 / max': `${s.flushMs.p95} / ${s.flushMs.max} ms`,
+    'Broadcast lag p95': `${s.broadcastLagMs.p95} ms`,
+    'Dropped live points': s.livePointsDropped,
+    'Lost points': s.pointsLost,
+    'Redis circuit': s.redisCircuit.replace('_', ' '),
+  };
+  $('stats').replaceChildren(...Object.entries(rows).flatMap(([name, value]) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = name; dd.textContent = value;
+    return [dt, dd];
+  }));
+});
+
+connect();
+</script>
+</body>
+</html>
