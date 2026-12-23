@@ -1,4 +1,4 @@
-# Fleet Tracking — Real-Time Ingestion Backend (.NET 10)
+# Fleet Tracking — Real-Time Ingestion Backend
 
 A write-heavy, real-time fleet tracking backend built with **.NET 10**, **PostgreSQL/PostGIS**, **Redis**, and **SignalR**. Vehicles stream GPS batches over HTTP; the system persists every accepted batch exactly once into time-partitioned PostGIS tables, maintains hot vehicle positions in Redis, fans out throttled live updates over WebSockets, tracks trip ETAs against actual arrivals, and stays online even when Redis goes down.
 
